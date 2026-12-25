@@ -475,8 +475,9 @@ func (p *Parser) scanArg() (string, []PathStep, error) {
 		if p.pos >= n {
 			return b.String(), nil, fmt.Errorf("unexpected EOF in variable reference, missing }")
 		}
-		hasAt, atStart := src[p.pos] == '@', p.pos
-		if hasAt {
+		atCount, atStart := 0, p.pos
+		for p.pos < n && src[p.pos] == '@' {
+			atCount++
 			p.pos++
 			p.skipWS()
 		}
@@ -488,11 +489,11 @@ func (p *Parser) scanArg() (string, []PathStep, error) {
 		if !ok {
 			return b.String(), nil, fmt.Errorf("args error")
 		}
-		if hasAt {
-			if identStart == atStart+1 {
+		if atCount > 0 {
+			if identStart == atStart+atCount {
 				part = src[atStart:p.pos]
 			} else {
-				part = "@" + part
+				part = strings.Repeat("@", atCount) + part
 			}
 		}
 		p.skipWS()

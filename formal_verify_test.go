@@ -1110,6 +1110,8 @@ func TestFormalParserDifferential(t *testing.T) {
 		`{user}{name} == "Alice"`,
 		`{user}{name}{first} == "Alice"`,
 		`{@env}{key} == "prod"`,
+		`{@@test} == "CA"`,
+		`{@@env.key} == "prod"`,
 		`{var5-type-2} == 1`,
 		`{user.name} == "Alice"`,
 		`{users[0]} == 42`,
