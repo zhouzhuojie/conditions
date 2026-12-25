@@ -5,144 +5,180 @@ import (
 	"fmt"
 )
 
-// resolveVar looks up a variable in args and converts it to the appropriate literal.
-func resolveVar(name string, args map[string]interface{}) (Expr, error) {
-	val, ok := args[name]
-	if !ok {
-		return falseExpr, fmt.Errorf("argument: %v not found", name)
-	}
-	if val == nil {
-		return falseExpr, fmt.Errorf("unsupported argument nil type for %s", name)
-	}
-	return valueToExpr(val)
+type valKind uint8
+
+const (
+	valInvalid valKind = iota
+	valBool
+	valNum
+	valStr
+	valStrSlice
+	valNumSlice
+	valRawSlice
+)
+
+type evalVal struct {
+	kind valKind
+	b    bool
+	n    float64
+	s    string
+	raw  any
 }
 
-// resolvePathRef resolves a nested path expression by walking through
-// nested maps and slices in args.
-//
-//	{user.name}    → args["user"]["name"]
-//	{users[0]}     → args["users"][0]
-//	{data[0].name} → args["data"][0]["name"]
-func resolvePathRef(ref *PathRef, args map[string]interface{}) (Expr, error) {
-	current, ok := args[ref.Root]
+func resolveVarVal(name string, args map[string]interface{}) (evalVal, error) {
+	val, ok := args[name]
 	if !ok {
-		return falseExpr, fmt.Errorf("argument: %v not found", ref.Root)
+		return evalVal{}, fmt.Errorf("argument: %v not found", name)
 	}
+	if val == nil {
+		return evalVal{}, fmt.Errorf("unsupported argument nil type for %s", name)
+	}
+	return valueToEvalVal(val)
+}
 
+func resolvePathRaw(ref *PathRef, args map[string]interface{}) (interface{}, error) {
+	cur, ok := args[ref.Root]
+	if !ok {
+		return nil, fmt.Errorf("argument: %v not found", ref.Root)
+	}
 	for _, step := range ref.Steps {
-		if current == nil {
-			return falseExpr, fmt.Errorf("nil value encountered traversing %s", ref.Root)
+		if cur == nil {
+			return nil, fmt.Errorf("nil value encountered traversing %s", ref.Root)
 		}
-
 		if step.IsIndex {
-			arr, ok := current.([]interface{})
+			arr, ok := cur.([]interface{})
 			if !ok {
-				return falseExpr, fmt.Errorf("cannot index non-array value traversing %s", ref.Root)
+				return nil, fmt.Errorf("cannot index non-array value traversing %s", ref.Root)
 			}
 			idx := step.Index
 			if idx < 0 {
-				idx = len(arr) + idx
+				idx += len(arr)
 			}
 			if idx < 0 || idx >= len(arr) {
-				return falseExpr, fmt.Errorf("index %d out of bounds traversing %s", step.Index, ref.Root)
+				return nil, fmt.Errorf("index %d out of bounds traversing %s", step.Index, ref.Root)
 			}
-			current = arr[idx]
+			cur = arr[idx]
 		} else {
-			m, ok := current.(map[string]interface{})
+			m, ok := cur.(map[string]interface{})
 			if !ok {
-				return falseExpr, fmt.Errorf("cannot access key %q on non-map value traversing %s", step.Key, ref.Root)
+				return nil, fmt.Errorf("cannot access key %q on non-map value traversing %s", step.Key, ref.Root)
 			}
-			v, ok := m[step.Key]
-			if !ok {
-				return falseExpr, fmt.Errorf("key %q not found traversing %s", step.Key, ref.Root)
+			if cur, ok = m[step.Key]; !ok {
+				return nil, fmt.Errorf("key %q not found traversing %s", step.Key, ref.Root)
 			}
-			current = v
 		}
 	}
-
-	if current == nil {
-		return falseExpr, fmt.Errorf("nil value at end of path %s", ref.Root)
+	if cur == nil {
+		return nil, fmt.Errorf("nil value at end of path %s", ref.Root)
 	}
-	return valueToExpr(current)
+	return cur, nil
 }
 
-// valueToExpr converts a Go value to an AST literal expression.
-func valueToExpr(val interface{}) (Expr, error) {
-	if val == nil {
-		return falseExpr, fmt.Errorf("unsupported nil type")
+func resolvePathVal(ref *PathRef, args map[string]interface{}) (evalVal, error) {
+	raw, err := resolvePathRaw(ref, args)
+	if err != nil {
+		return evalVal{}, err
 	}
+	return valueToEvalVal(raw)
+}
 
+func resolveVarBool(name string, args map[string]interface{}) (bool, error) {
+	val, ok := args[name]
+	if !ok {
+		return false, fmt.Errorf("argument: %v not found", name)
+	}
+	if b, ok := val.(bool); ok {
+		return b, nil
+	}
+	if val == nil {
+		return false, fmt.Errorf("unsupported argument nil type for %s", name)
+	}
+	return false, fmt.Errorf("literal is not a boolean: %v", val)
+}
+
+func resolvePathBool(ref *PathRef, args map[string]interface{}) (bool, error) {
+	raw, err := resolvePathRaw(ref, args)
+	if err != nil {
+		return false, err
+	}
+	if b, ok := raw.(bool); ok {
+		return b, nil
+	}
+	return false, fmt.Errorf("literal is not a boolean: %v", raw)
+}
+
+func toFloat64Fast(val interface{}) (float64, bool, error) {
 	switch v := val.(type) {
-	// Signed integers
-	case int:
-		return &NumberLiteral{Val: float64(v)}, nil
-	case int8:
-		return &NumberLiteral{Val: float64(v)}, nil
-	case int16:
-		return &NumberLiteral{Val: float64(v)}, nil
-	case int32:
-		return &NumberLiteral{Val: float64(v)}, nil
-	case int64:
-		return &NumberLiteral{Val: float64(v)}, nil
-
-	// Unsigned integers
-	case uint:
-		return &NumberLiteral{Val: float64(v)}, nil
-	case uint8:
-		return &NumberLiteral{Val: float64(v)}, nil
-	case uint16:
-		return &NumberLiteral{Val: float64(v)}, nil
-	case uint32:
-		return &NumberLiteral{Val: float64(v)}, nil
-	case uint64:
-		return &NumberLiteral{Val: float64(v)}, nil
-
-	// Floats
-	case float32:
-		return &NumberLiteral{Val: float64(v)}, nil
 	case float64:
-		return &NumberLiteral{Val: v}, nil
-
-	// Scalars
-	case string:
-		return &StringLiteral{Val: v}, nil
-	case bool:
-		return boolExpr(v), nil
+		return v, true, nil
+	case int:
+		return float64(v), true, nil
+	case int64:
+		return float64(v), true, nil
+	case int32:
+		return float64(v), true, nil
+	case float32:
+		return float64(v), true, nil
+	case uint:
+		return float64(v), true, nil
+	case uint64:
+		return float64(v), true, nil
+	case uint32:
+		return float64(v), true, nil
+	case int16:
+		return float64(v), true, nil
+	case int8:
+		return float64(v), true, nil
+	case uint16:
+		return float64(v), true, nil
+	case uint8:
+		return float64(v), true, nil
 	case json.Number:
 		f, err := v.Float64()
 		if err != nil {
-			return falseExpr, fmt.Errorf("unsupported JSON Number %v: %s", val, err)
+			return 0, false, fmt.Errorf("unsupported JSON Number %v: %s", val, err)
 		}
-		return &NumberLiteral{Val: f}, nil
-
-	// Typed slices — fast paths
-	case []string:
-		return NewSliceStringLiteral(v), nil
-	case []float64:
-		return NewSliceNumberLiteral(v), nil
-	case []int:
-		return NewSliceNumberLiteral(toFloat64Slice(v)), nil
-	case []int32:
-		return NewSliceNumberLiteral(toFloat64Slice(v)), nil
-	case []int64:
-		return NewSliceNumberLiteral(toFloat64Slice(v)), nil
-	case []float32:
-		return NewSliceNumberLiteral(toFloat64Slice(v)), nil
-	case []json.Number:
-		return convertJSONNumberSlice(v)
-
-	// []interface{} from JSON unmarshaling
-	case []interface{}:
-		return convertInterfaceSlice(v)
+		return f, true, nil
 	}
-
-	return falseExpr, fmt.Errorf("unsupported type: %T", val)
+	return 0, false, nil
 }
 
-// toFloat64Slice converts a numeric slice to []float64 using generics.
-func toFloat64Slice[S ~[]E, E interface {
-	~int | ~int8 | ~int16 | ~int32 | ~int64 | ~uint | ~uint8 | ~uint16 | ~uint32 | ~uint64 | ~float32 | ~float64
-}](s S) []float64 {
+func valueToEvalVal(val interface{}) (evalVal, error) {
+	if val == nil {
+		return evalVal{}, fmt.Errorf("unsupported nil type")
+	}
+	switch v := val.(type) {
+	case string:
+		return evalVal{kind: valStr, s: v}, nil
+	case float64:
+		return evalVal{kind: valNum, n: v}, nil
+	case int:
+		return evalVal{kind: valNum, n: float64(v)}, nil
+	case bool:
+		return evalVal{kind: valBool, b: v}, nil
+	case []string:
+		return evalVal{kind: valStrSlice, raw: val}, nil
+	case []float64:
+		return evalVal{kind: valNumSlice, raw: val}, nil
+	case []int, []int32, []int64, []float32, []json.Number:
+		return evalVal{kind: valRawSlice, raw: val}, nil
+	case []interface{}:
+		if len(v) == 0 {
+			return evalVal{}, fmt.Errorf("empty slice not castable")
+		}
+		return evalVal{kind: valRawSlice, raw: val}, nil
+	}
+	if f, ok, err := toFloat64Fast(val); ok {
+		return evalVal{kind: valNum, n: f}, nil
+	} else if err != nil {
+		return evalVal{}, err
+	}
+	return evalVal{}, fmt.Errorf("unsupported type: %T", val)
+}
+
+// --- Legacy helpers (for unit test compatibility) ---
+
+func toFloat64Slice[S ~[]E, E numeric](s S) []float64 {
 	out := make([]float64, len(s))
 	for i, v := range s {
 		out[i] = float64(v)
@@ -150,7 +186,6 @@ func toFloat64Slice[S ~[]E, E interface {
 	return out
 }
 
-// convertJSONNumberSlice converts []json.Number to a SliceNumberLiteral.
 func convertJSONNumberSlice(nums []json.Number) (Expr, error) {
 	out := make([]float64, 0, len(nums))
 	for _, n := range nums {
@@ -163,23 +198,15 @@ func convertJSONNumberSlice(nums []json.Number) (Expr, error) {
 	return NewSliceNumberLiteral(out), nil
 }
 
-// convertInterfaceSlice handles []interface{} from JSON unmarshaling.
 func convertInterfaceSlice(items []interface{}) (Expr, error) {
 	if len(items) == 0 {
 		return falseExpr, fmt.Errorf("empty slice not castable")
 	}
-
 	switch items[0].(type) {
 	case string:
-		return convertTypedSlice(items, func(v interface{}) (string, bool) {
-			s, ok := v.(string)
-			return s, ok
-		})
+		return convertTypedSlice(items, func(v interface{}) (string, bool) { s, ok := v.(string); return s, ok })
 	case float64:
-		return convertTypedSlice(items, func(v interface{}) (float64, bool) {
-			f, ok := v.(float64)
-			return f, ok
-		})
+		return convertTypedSlice(items, func(v interface{}) (float64, bool) { f, ok := v.(float64); return f, ok })
 	case json.Number:
 		nums := make([]json.Number, 0, len(items))
 		for _, v := range items {
@@ -191,12 +218,9 @@ func convertInterfaceSlice(items []interface{}) (Expr, error) {
 		}
 		return convertJSONNumberSlice(nums)
 	}
-
 	return falseExpr, fmt.Errorf("unsupported slice element type: %T", items[0])
 }
 
-// convertTypedSlice is a generic helper that converts []interface{} to a typed slice,
-// returning the appropriate literal expression.
 func convertTypedSlice[T any](items []interface{}, cast func(interface{}) (T, bool)) (Expr, error) {
 	out := make([]T, 0, len(items))
 	for _, item := range items {
