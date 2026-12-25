@@ -1,13 +1,20 @@
 package conditions
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"math/rand"
 	"regexp"
+	"strconv"
+	"strings"
 	"sync"
 	"testing"
+	"testing/iotest"
+	"text/scanner"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -734,4 +741,758 @@ func FuzzEvalStructured(f *testing.F) {
 			t.Fatalf("result mismatch for %q args=%#v: fast=%v ref=%v", cond, args, fastRes, refRes)
 		}
 	})
+}
+
+// ============================================================================
+// 7. Reference text/scanner Parser Oracle & Differential Parser Verification
+// ============================================================================
+
+type refScannerParser struct {
+	s   scanner.Scanner
+	buf struct {
+		tok rune
+		tt  string
+		n   int
+	}
+	pathBuf []PathStep
+}
+
+func refParse(cond string) (Expr, error) {
+	p := &refScannerParser{}
+	p.s.Init(strings.NewReader(cond))
+	p.s.Mode = scanner.ScanIdents | scanner.ScanFloats | scanner.ScanStrings
+	p.s.Error = func(*scanner.Scanner, string) {}
+	return p.parseExpr()
+}
+
+func (p *refScannerParser) scan() (rune, string) {
+	if p.buf.n != 0 {
+		p.buf.n = 0
+	} else {
+		p.buf.tok, p.buf.tt = p.s.Scan(), p.s.TokenText()
+	}
+	return p.buf.tok, p.buf.tt
+}
+
+func (p *refScannerParser) unscan() { p.buf.n = 1 }
+
+func (p *refScannerParser) scanWithMapping() (Token, string) {
+	t, tt := p.scan()
+	var tok Token
+	switch t {
+	case scanner.EOF:
+		tok = EOF
+	case '(':
+		tok = LPAREN
+	case ')':
+		tok = RPAREN
+	case '-':
+		t, tt = p.scan()
+		if t == scanner.Float || t == scanner.Int {
+			tok, tt = NUMBER, "-"+tt
+		} else {
+			tok = ILLEGAL
+		}
+	case scanner.Float, scanner.Int:
+		tok = NUMBER
+	case '{':
+		name, segs, err := p.scanArg()
+		if err != nil {
+			tok = ILLEGAL
+		} else if len(segs) > 0 {
+			tok, tt, p.pathBuf = PATH, name, segs
+		} else {
+			tok, tt = IDENT, name
+		}
+	case '[':
+		var b strings.Builder
+		ok := false
+		for i := 0; i < maxArrayLen; i++ {
+			ct, ctTxt := p.scan()
+			if ct == scanner.EOF {
+				break
+			}
+			if ct == ']' {
+				ok = true
+				break
+			}
+			b.WriteString(ctTxt)
+		}
+		if ok {
+			tok, tt = ARRAY, b.String()
+		} else {
+			tok = ILLEGAL
+		}
+	case '!':
+		t, tt = p.scan()
+		switch t {
+		case '=':
+			tok, tt = NEQ, "!="
+		case '~':
+			tok, tt = NEREG, "!~"
+		default:
+			tok = ILLEGAL
+		}
+	case '>':
+		if t, _ = p.scan(); t == '=' {
+			tok, tt = GTE, ">="
+		} else {
+			tok, tt = GT, ">"
+			p.unscan()
+		}
+	case '<':
+		if t, _ = p.scan(); t == '=' {
+			tok, tt = LTE, "<="
+		} else {
+			tok, tt = LT, "<"
+			p.unscan()
+		}
+	case '=':
+		t, tt = p.scan()
+		switch t {
+		case '=':
+			tok, tt = EQ, "=="
+		case '~':
+			tok, tt = EREG, "=~"
+		default:
+			tok = ILLEGAL
+		}
+	case '/':
+		var b strings.Builder
+		b.WriteByte('/')
+		for {
+			ct, ctTxt := p.scan()
+			if ct == scanner.EOF {
+				return ILLEGAL, ""
+			}
+			b.WriteString(ctTxt)
+			if ct == '/' {
+				tok = STRING
+				break
+			}
+		}
+		tt = b.String()
+	case scanner.String:
+		tok = STRING
+	case scanner.Ident:
+		switch strings.ToUpper(tt) {
+		case "AND":
+			tok = AND
+		case "OR":
+			tok = OR
+		case "XOR":
+			tok = XOR
+		case "NAND":
+			tok = NAND
+		case "IN":
+			tok = IN
+		case "NOT":
+			_, tmp := p.scan()
+			switch strings.ToUpper(tmp) {
+			case "IN":
+				tok, tt = NOTIN, "NOT IN"
+			case "CONTAINS":
+				tok, tt = NOTCONTAINS, "NOT CONTAINS"
+			default:
+				p.unscan()
+				tok = ILLEGAL
+			}
+		case "TRUE":
+			tok = TRUE
+		case "FALSE":
+			tok = FALSE
+		case "CONTAINS":
+			tok = CONTAINS
+		default:
+			tok = ILLEGAL
+		}
+	}
+	return tok, tt
+}
+
+func (p *refScannerParser) parseExpr() (Expr, error) {
+	expr, err := p.parseUnaryExpr()
+	if err != nil {
+		return nil, err
+	}
+	for {
+		op, tx := p.scanWithMapping()
+		if op == ILLEGAL {
+			return nil, fmt.Errorf("ILLEGAL %s", tx)
+		}
+		if !op.isOperator() {
+			p.unscan()
+			return expr, nil
+		}
+		rhs, err := p.parseUnaryExpr()
+		if err != nil {
+			return nil, err
+		}
+		if lhs, ok := expr.(*BinaryExpr); ok && lhs.Op.Precedence() <= op.Precedence() {
+			expr = &BinaryExpr{LHS: lhs.LHS, RHS: &BinaryExpr{LHS: lhs.RHS, RHS: rhs, Op: op}, Op: lhs.Op}
+		} else {
+			expr = &BinaryExpr{LHS: expr, RHS: rhs, Op: op}
+		}
+	}
+}
+
+func (p *refScannerParser) parseUnaryExpr() (Expr, error) {
+	tok, lit := p.scanWithMapping()
+	if tok == LPAREN {
+		expr, err := p.parseExpr()
+		if err != nil {
+			return nil, err
+		}
+		if tok, _ := p.scanWithMapping(); tok != RPAREN {
+			return nil, fmt.Errorf("missing )")
+		}
+		return &ParenExpr{Expr: expr}, nil
+	}
+	switch tok {
+	case IDENT:
+		return &VarRef{Val: lit}, nil
+	case PATH:
+		ref := &PathRef{Root: lit, Steps: p.pathBuf}
+		p.pathBuf = nil
+		return ref, nil
+	case STRING:
+		if len(lit) < 2 {
+			return nil, fmt.Errorf("invalid string literal: %s", lit)
+		}
+		if lit[0] == '"' && lit[len(lit)-1] == '"' {
+			if unquoted, err := strconv.Unquote(lit); err == nil {
+				return &StringLiteral{Val: unquoted}, nil
+			}
+			return &StringLiteral{Val: lit[1 : len(lit)-1]}, nil
+		}
+		return &StringLiteral{Val: lit[1 : len(lit)-1]}, nil
+	case NUMBER:
+		v, err := strconv.ParseFloat(lit, 64)
+		if err != nil {
+			return nil, err
+		}
+		return &NumberLiteral{Val: v}, nil
+	case TRUE, FALSE:
+		return &BooleanLiteral{Val: tok == TRUE}, nil
+	case ARRAY:
+		var raw []interface{}
+		if err := json.Unmarshal([]byte("["+lit+"]"), &raw); err != nil {
+			return nil, err
+		}
+		if len(raw) == 0 {
+			return nil, fmt.Errorf("empty slice")
+		}
+		switch raw[0].(type) {
+		case string:
+			vals := make([]string, 0, len(raw))
+			for _, v := range raw {
+				s, ok := v.(string)
+				if !ok {
+					return nil, fmt.Errorf("mixed")
+				}
+				vals = append(vals, s)
+			}
+			return NewSliceStringLiteral(vals), nil
+		case float64:
+			vals := make([]float64, 0, len(raw))
+			for _, v := range raw {
+				f, ok := v.(float64)
+				if !ok {
+					return nil, fmt.Errorf("mixed")
+				}
+				vals = append(vals, f)
+			}
+			return NewSliceNumberLiteral(vals), nil
+		default:
+			return nil, fmt.Errorf("unknown slice type")
+		}
+	}
+	return nil, fmt.Errorf("parse error")
+}
+
+func (p *refScannerParser) scanArg() (string, []PathStep, error) {
+	var b strings.Builder
+	sep, first := "", true
+	for {
+		t, tt := p.scan()
+		if t == scanner.EOF {
+			return b.String(), nil, fmt.Errorf("eof")
+		}
+		b.WriteString(sep)
+		b.WriteString(tt)
+		if t == '@' {
+			continue
+		}
+		t, _ = p.scan()
+		if t == scanner.EOF {
+			return b.String(), nil, fmt.Errorf("eof")
+		}
+		if first && (t == '.' || t == '[') {
+			segs, err := p.scanPathSegments(t)
+			return b.String(), segs, err
+		}
+		first = false
+		if t == '-' {
+			sep = "-"
+			continue
+		}
+		if t == '}' {
+			if ti, _ := p.scan(); ti == '{' {
+				sep = "."
+				continue
+			}
+			p.unscan()
+			return b.String(), nil, nil
+		}
+		return b.String(), nil, fmt.Errorf("args error")
+	}
+}
+
+func (p *refScannerParser) scanPathSegments(delim rune) ([]PathStep, error) {
+	var segs []PathStep
+	addStep := func(d rune) error {
+		if d == '.' {
+			tk, key := p.scan()
+			if tk != scanner.Ident {
+				return fmt.Errorf("expected ident")
+			}
+			segs = append(segs, PathStep{Key: key})
+			return nil
+		}
+		var idxStr strings.Builder
+		for {
+			ti, part := p.scan()
+			if ti == scanner.EOF {
+				return fmt.Errorf("eof")
+			}
+			if ti == ']' {
+				break
+			}
+			idxStr.WriteString(part)
+		}
+		if idxStr.Len() == 0 {
+			return fmt.Errorf("empty")
+		}
+		idx, err := strconv.Atoi(idxStr.String())
+		if err != nil {
+			return err
+		}
+		segs = append(segs, PathStep{IsIndex: true, Index: idx})
+		return nil
+	}
+	if err := addStep(delim); err != nil {
+		return nil, err
+	}
+	for {
+		t, _ := p.scan()
+		switch t {
+		case '.', '[':
+			if err := addStep(t); err != nil {
+				return nil, err
+			}
+		case '}':
+			return segs, nil
+		default:
+			return nil, fmt.Errorf("unexpected")
+		}
+	}
+}
+
+func TestFormalParserDifferential(t *testing.T) {
+	corpus := []string{
+		`true`,
+		`false`,
+		`{foo} == "hello"`,
+		`{foo} != "world"`,
+		`{foo} > 10 AND {foo} < 20`,
+		`{foo} >= -10.5 OR {bar} <= 1e3`,
+		`({a} AND {b}) XOR ({c} NAND {d})`,
+		`{user}{name} == "Alice"`,
+		`{user}{name}{first} == "Alice"`,
+		`{@env}{key} == "prod"`,
+		`{var5-type-2} == 1`,
+		`{user.name} == "Alice"`,
+		`{users[0]} == 42`,
+		`{users[-1].tags[2]} == "vip"`,
+		`{user . name} == "Alice"`,
+		`{users[ 0 ]} == 42`,
+		`{x} IN ["a", "b", "c"]`,
+		`{x} NOT IN ["a\"b", "c\\d"]`,
+		`{x} IN [1, -2.5, 3e2]`,
+		`{x} CONTAINS "admin"`,
+		`{x} NOT CONTAINS "spam"`,
+		`{status} =~ /^5\d\d/`,
+		`{status} !~ /\.json$/`,
+		`{s} == "he said \"hi\"\n"`,
+		`{s} =~ "\d+"`,
+		// Invalid expressions
+		``,
+		`A`,
+		`{var0} == DEMO`,
+		`!{var0}`,
+		`{foo} in []`,
+		`{foo} in [1, "2"]`,
+		`{foo} in [foobar]`,
+		`{foo} in ["unterminated`,
+		`{foo`,
+		`({foo} == 1`,
+		`{a[]}`,
+		`{a[abc]}`,
+		`{a.123}`,
+		`{x} not foo`,
+	}
+
+	for _, cond := range corpus {
+		t.Run(cond, func(t *testing.T) {
+			fastExpr, fastErr := Parse(cond)
+			refExpr, refErr := refParse(cond)
+			assert.Equal(t, refErr != nil, fastErr != nil,
+				"parse error mismatch for %q: fast=%v ref=%v", cond, fastErr, refErr)
+			if fastErr == nil && refErr == nil {
+				assert.Equal(t, refExpr.String(), fastExpr.String(), "AST mismatch for %q", cond)
+				assert.ElementsMatch(t, Variables(refExpr), Variables(fastExpr), "Variables mismatch for %q", cond)
+			}
+		})
+	}
+}
+
+// FuzzParserDifferential compares our custom byte parser against the original
+// text/scanner reference parser on generated DSL expressions.
+func FuzzParserDifferential(f *testing.F) {
+	seeds := []string{
+		`{a} == 1 AND {b} != "x"`,
+		`{user.name} IN ["Alice", "Bob"]`,
+		`{data[0].val} >= -3.14 OR ({flag} XOR false)`,
+		`{@env}{key} =~ /^prod/`,
+		`{a-1}{b-2} CONTAINS "ok"`,
+		`{x} IN [1, 2, 3]`,
+		`({a} > 10 AND {a} < 20) NAND {b}`,
+	}
+	for _, s := range seeds {
+		f.Add(s)
+	}
+	f.Fuzz(func(t *testing.T, input string) {
+		// Skip intentional improvements over text/scanner:
+		// - whitespace inside /.../ regexes (byte parser preserves spaces; text/scanner stripped them)
+		// - Go hex/octal literals (0x/0o/0b) or raw backtick strings or char literals
+		// - extreme paren nesting (>maxParenDepth)
+		if !utf8.ValidString(input) || strings.ContainsAny(input, "`'\x00") || len(input) > 256 {
+			return
+		}
+		fastExpr, fastErr := Parse(input)
+		refExpr, refErr := refParse(input)
+		if fastErr == nil && refErr == nil {
+			// When both succeed, ASTs must agree unless regex had whitespace stripped by text/scanner.
+			if !strings.Contains(input, "/") && fastExpr.String() != refExpr.String() {
+				t.Fatalf("AST mismatch for %q:\nfast: %s\nref:  %s", input, fastExpr.String(), refExpr.String())
+			}
+		}
+	})
+}
+
+// ============================================================================
+// 8. Structural Tests (AST Shapes, Readers, Edge Cases, Hand-Built ASTs)
+// ============================================================================
+
+func TestStructuralASTShapes(t *testing.T) {
+	t.Run("composed key produces flat VarRef", func(t *testing.T) {
+		expr, err := Parse(`{a}{b}{c} == 1`)
+		require.NoError(t, err)
+		be, ok := expr.(*BinaryExpr)
+		require.True(t, ok)
+		vr, ok := be.LHS.(*VarRef)
+		require.True(t, ok)
+		assert.Equal(t, "a.b.c", vr.Val)
+	})
+
+	t.Run("dotted and indexed produces PathRef", func(t *testing.T) {
+		expr, err := Parse(`{a.b[0].c[-1]} == 1`)
+		require.NoError(t, err)
+		be, ok := expr.(*BinaryExpr)
+		require.True(t, ok)
+		pr, ok := be.LHS.(*PathRef)
+		require.True(t, ok)
+		assert.Equal(t, "a", pr.Root)
+		assert.Equal(t, []PathStep{
+			{Key: "b"},
+			{IsIndex: true, Index: 0},
+			{Key: "c"},
+			{IsIndex: true, Index: -1},
+		}, pr.Steps)
+	})
+
+	t.Run("at-prefix with space inside braces", func(t *testing.T) {
+		expr, err := Parse(`{@ env} == "prod"`)
+		require.NoError(t, err)
+		r, err := Evaluate(expr, map[string]interface{}{"@env": "prod"})
+		require.NoError(t, err)
+		assert.True(t, r)
+	})
+
+	t.Run("at-prefix in composed tail", func(t *testing.T) {
+		expr, err := Parse(`{a}{@b} == 1`)
+		require.NoError(t, err)
+		r, err := Evaluate(expr, map[string]interface{}{"a.@b": 1})
+		require.NoError(t, err)
+		assert.True(t, r)
+	})
+
+	t.Run("unicode identifiers in var and path", func(t *testing.T) {
+		expr, err := Parse(`{café.naïve_1} == "ok" AND {αβ} == 2`)
+		require.NoError(t, err)
+		r, err := Evaluate(expr, map[string]interface{}{
+			"café": map[string]interface{}{"naïve_1": "ok"},
+			"αβ":   2,
+		})
+		require.NoError(t, err)
+		assert.True(t, r)
+	})
+
+	t.Run("SliceNumberLiteral skips sort when NaN present", func(t *testing.T) {
+		vals := make([]float64, 20)
+		for i := range vals {
+			vals[i] = float64(i)
+		}
+		vals[10] = math.NaN()
+		snl := NewSliceNumberLiteral(vals)
+		assert.Nil(t, snl.sorted)
+		assert.True(t, numInLiteral(5, snl))
+		assert.False(t, numInLiteral(math.NaN(), snl))
+	})
+}
+
+func TestStructuralParserReaders(t *testing.T) {
+	longExpr := strings.Repeat(" ", 600) + `{x} == 1`
+
+	t.Run("empty strings.Reader", func(t *testing.T) {
+		_, err := NewParser(strings.NewReader("")).Parse()
+		assert.Error(t, err)
+	})
+	t.Run("large strings.Reader (>512 bytes)", func(t *testing.T) {
+		expr, err := NewParser(strings.NewReader(longExpr)).Parse()
+		require.NoError(t, err)
+		r, err := Evaluate(expr, map[string]interface{}{"x": 1})
+		require.NoError(t, err)
+		assert.True(t, r)
+	})
+	t.Run("small generic io.Reader", func(t *testing.T) {
+		expr, err := NewParser(bytes.NewBufferString(`{x} == 1`)).Parse()
+		require.NoError(t, err)
+		r, err := Evaluate(expr, map[string]interface{}{"x": 1})
+		require.NoError(t, err)
+		assert.True(t, r)
+	})
+	t.Run("large generic io.Reader (>512 bytes)", func(t *testing.T) {
+		expr, err := NewParser(bytes.NewBufferString(longExpr)).Parse()
+		require.NoError(t, err)
+		r, err := Evaluate(expr, map[string]interface{}{"x": 1})
+		require.NoError(t, err)
+		assert.True(t, r)
+	})
+	t.Run("erroring io.Reader", func(t *testing.T) {
+		_, err := NewParser(iotest.ErrReader(errors.New("boom"))).Parse()
+		assert.Error(t, err)
+	})
+	t.Run("nil io.Reader does not panic", func(t *testing.T) {
+		_, err := NewParser(nil).Parse()
+		assert.Error(t, err)
+	})
+}
+
+func TestStructuralParserEdgeCases(t *testing.T) {
+	t.Run("max parenthesis nesting depth guard", func(t *testing.T) {
+		deep := strings.Repeat("(", maxParenDepth+1) + "true" + strings.Repeat(")", maxParenDepth+1)
+		_, err := Parse(deep)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "depth")
+	})
+
+	t.Run("array index overflow and malformed indices", func(t *testing.T) {
+		badIndices := []string{
+			`{a[99999999999999999999999999]} == 1`,
+			`{a[-99999999999999999999999999]} == 1`,
+			`{a[]} == 1`,
+			`{a[abc]} == 1`,
+			`{a[0} == 1`,
+			`{a[0x]} == 1`,
+			`{a[`,
+			`{a.`,
+			`{a.123} == 1`,
+			`{a.b!}`,
+			`{a.b`,
+		}
+		for _, cond := range badIndices {
+			_, err := Parse(cond)
+			assert.Error(t, err, "expected parse error for %q", cond)
+		}
+	})
+
+	t.Run("escaped strings and negative/scientific numbers in arrays", func(t *testing.T) {
+		expr, err := Parse(`{s} IN ["a\"b", "c\\d", "\n"]`)
+		require.NoError(t, err)
+		r, err := Evaluate(expr, map[string]interface{}{"s": `a"b`})
+		require.NoError(t, err)
+		assert.True(t, r)
+
+		expr2, err := Parse(`{n} IN [-1, -2.5, 1e3, 0]`)
+		require.NoError(t, err)
+		r2, err := Evaluate(expr2, map[string]interface{}{"n": -2.5})
+		require.NoError(t, err)
+		assert.True(t, r2)
+	})
+
+	t.Run("malformed arrays, numbers, strings, regexes, operators", func(t *testing.T) {
+		badExprs := []string{
+			`{x} IN ["a", "b"`,
+			`{x} IN ["a" "b"]`,
+			`{x} IN ["unterminated`,
+			`{x} IN ["bad\z"]`,
+			`{x} IN [1, 2,`,
+			`{x} IN [1 2]`,
+			`{x} IN [1, -]`,
+			`{x} IN [`,
+			`{x} == "unterminated`,
+			"{x} == \"line1\nline2\"",
+			`{x} =~ /unterminated`,
+			`{x} =`,
+			`{x} !`,
+			`{x} = 1`,
+			`{x} ! 1`,
+			`{x} not foo`,
+			`{x} not`,
+			`{x} == -`,
+			`{x} == 1e+`,
+			`({x} == 1`,
+			`{x`,
+			`{`,
+			`{123}`,
+			`{a-`,
+			`{a-!}`,
+			`{a}{`,
+			`{a}{!}`,
+			`{a?}`,
+		}
+		for _, cond := range badExprs {
+			_, err := Parse(cond)
+			assert.Error(t, err, "expected parse error for %q", cond)
+		}
+	})
+
+	t.Run("valid edge syntax: leading dot float, spaced negative, scientific", func(t *testing.T) {
+		expr, err := Parse(`{x} == .5 AND {y} == - 2 AND ({z} == 1e-2)`)
+		require.NoError(t, err)
+		r, err := Evaluate(expr, map[string]interface{}{"x": 0.5, "y": -2.0, "z": 0.01})
+		require.NoError(t, err)
+		assert.True(t, r)
+	})
+}
+
+func TestStructuralHandBuiltASTs(t *testing.T) {
+	env := map[string]interface{}{
+		"a": 10, "b": 20, "s": "hello", "p": "^hel",
+		"t": true, "f": false,
+		"l": []string{"hello", "world"}, "n": []int{10, 20},
+	}
+
+	cases := []struct {
+		name string
+		expr Expr
+		want bool
+	}{
+		{"AND", &BinaryExpr{Op: AND, LHS: &VarRef{Val: "t"}, RHS: &VarRef{Val: "f"}}, false},
+		{"OR", &BinaryExpr{Op: OR, LHS: &VarRef{Val: "f"}, RHS: &VarRef{Val: "t"}}, true},
+		{"XOR", &BinaryExpr{Op: XOR, LHS: &VarRef{Val: "t"}, RHS: &VarRef{Val: "f"}}, true},
+		{"NAND", &BinaryExpr{Op: NAND, LHS: &VarRef{Val: "t"}, RHS: &VarRef{Val: "t"}}, false},
+		{"EQ", &BinaryExpr{Op: EQ, LHS: &VarRef{Val: "a"}, RHS: &NumberLiteral{Val: 10}}, true},
+		{"NEQ", &BinaryExpr{Op: NEQ, LHS: &VarRef{Val: "a"}, RHS: &VarRef{Val: "b"}}, true},
+		{"GT", &BinaryExpr{Op: GT, LHS: &VarRef{Val: "b"}, RHS: &VarRef{Val: "a"}}, true},
+		{"GTE", &BinaryExpr{Op: GTE, LHS: &VarRef{Val: "a"}, RHS: &VarRef{Val: "a"}}, true},
+		{"LT", &BinaryExpr{Op: LT, LHS: &VarRef{Val: "a"}, RHS: &VarRef{Val: "b"}}, true},
+		{"LTE", &BinaryExpr{Op: LTE, LHS: &VarRef{Val: "a"}, RHS: &VarRef{Val: "b"}}, true},
+		{"IN str", &BinaryExpr{Op: IN, LHS: &VarRef{Val: "s"}, RHS: &VarRef{Val: "l"}}, true},
+		{"NOTIN str", &BinaryExpr{Op: NOTIN, LHS: &VarRef{Val: "s"}, RHS: &VarRef{Val: "l"}}, false},
+		{"CONTAINS num", &BinaryExpr{Op: CONTAINS, LHS: &VarRef{Val: "n"}, RHS: &VarRef{Val: "a"}}, true},
+		{"NOTCONTAINS num", &BinaryExpr{Op: NOTCONTAINS, LHS: &VarRef{Val: "n"}, RHS: &VarRef{Val: "a"}}, false},
+		{"EREG dynamic", &BinaryExpr{Op: EREG, LHS: &VarRef{Val: "s"}, RHS: &VarRef{Val: "p"}}, true},
+		{"NEREG dynamic", &BinaryExpr{Op: NEREG, LHS: &VarRef{Val: "s"}, RHS: &VarRef{Val: "p"}}, false},
+		{"nested BinaryExpr in EQ", &BinaryExpr{
+			Op:  EQ,
+			LHS: &ParenExpr{Expr: &BinaryExpr{Op: LT, LHS: &VarRef{Val: "a"}, RHS: &VarRef{Val: "b"}}},
+			RHS: &BooleanLiteral{Val: true},
+		}, true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := Evaluate(tc.expr, env)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+
+	t.Run("unsupported operator and slow-path error propagation", func(t *testing.T) {
+		_, err := Evaluate(&BinaryExpr{Op: Token(999), LHS: trueExpr, RHS: falseExpr}, env)
+		assert.Error(t, err)
+		_, err = Evaluate(&BinaryExpr{Op: GT, LHS: &VarRef{Val: "s"}, RHS: &VarRef{Val: "a"}}, env)
+		assert.Error(t, err)
+		_, err = Evaluate(&BinaryExpr{Op: EREG, LHS: &VarRef{Val: "a"}, RHS: &VarRef{Val: "p"}}, env)
+		assert.Error(t, err)
+		_, err = Evaluate(&BinaryExpr{Op: EREG, LHS: &VarRef{Val: "s"}, RHS: &StringLiteral{Val: "["}}, env)
+		assert.Error(t, err)
+		_, err = Evaluate(&BinaryExpr{Op: EQ, LHS: &VarRef{Val: "missing"}, RHS: &VarRef{Val: "a"}}, env)
+		assert.Error(t, err)
+		_, err = Evaluate(&BinaryExpr{Op: EQ, LHS: &VarRef{Val: "a"}, RHS: &VarRef{Val: "missing"}}, env)
+		assert.Error(t, err)
+	})
+}
+
+func TestStructuralVariablesLargeAndEmpty(t *testing.T) {
+	t.Run("nil and constant expressions return nil", func(t *testing.T) {
+		assert.Nil(t, Variables(nil))
+		expr, err := Parse(`true AND false`)
+		require.NoError(t, err)
+		assert.Nil(t, Variables(expr))
+	})
+
+	t.Run("more than 16 unique variables with duplicates triggers map dedup", func(t *testing.T) {
+		var parts []string
+		for i := 0; i < 25; i++ {
+			parts = append(parts, fmt.Sprintf("{v%d} == %d", i, i))
+		}
+		parts = append(parts, "{v0} == 0", "{v20} == 20", "{v24} == 24")
+		expr, err := Parse(strings.Join(parts, " AND "))
+		require.NoError(t, err)
+
+		vars := Variables(expr)
+		assert.Len(t, vars, 25)
+		for i := 0; i < 25; i++ {
+			assert.Contains(t, vars, fmt.Sprintf("v%d", i))
+		}
+	})
+}
+
+func TestStructuralCompiledFastPathFallbacks(t *testing.T) {
+	badJSON := json.Number("not_a_num")
+	tests := []struct {
+		cond string
+		args map[string]interface{}
+	}{
+		{`{x} > 1 AND {x} < 10`, map[string]interface{}{"x": badJSON}},
+		{`{x} == 1`, map[string]interface{}{"x": badJSON}},
+		{`{x} > 1`, map[string]interface{}{"x": badJSON}},
+		{`{x} IN [1, 2]`, map[string]interface{}{"x": badJSON}},
+		{`{p.k} == 1`, map[string]interface{}{"p": map[string]interface{}{"k": badJSON}}},
+		{`{p.k} > 1`, map[string]interface{}{"p": map[string]interface{}{"k": badJSON}}},
+		{`{p.k} =~ /^a/`, map[string]interface{}{"p": map[string]interface{}{"k": 123}}},
+		{`{p.k} =~ /^a/`, map[string]interface{}{}},
+		{`{p.k}`, map[string]interface{}{"p": map[string]interface{}{"k": "not_bool"}}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.cond, func(t *testing.T) {
+			expr, err := Parse(tt.cond)
+			require.NoError(t, err)
+			_, err = Evaluate(expr, tt.args)
+			assert.Error(t, err)
+		})
+	}
 }

@@ -41,7 +41,7 @@ Go **1.24** (`go.mod`). Format with `go fmt`; no Makefile/npm/Docker.
 - Zero-allocation evaluation via stack-allocated `evalVal`; runtime slices are scanned in-place without building temporary maps/slices.
 - Syntax/precedence changes: `parser.go`, `ast.go`, `operators.go` + tests.
 - Binding/coercion changes: `resolve.go` + `evaluator_test.go` / `resolve_test.go` / `formal_verify_test.go`.
-- Table-driven tests; README examples in `TestReadme*` (`evaluator_test.go`); structural tests in `structural_test.go`; differential equivalence & fuzz targets in `formal_verify_test.go`.
+- Table-driven tests; README examples in `TestReadme*` (`evaluator_test.go`); structural, differential equivalence (eval & parser), and fuzz targets in `formal_verify_test.go`.
 
 ## Testing & QA
 

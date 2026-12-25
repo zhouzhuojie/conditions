@@ -231,13 +231,15 @@ Existing behavior tests serve as the specification, reinforced by three verifica
    ```bash
    lean formal/Spec.lean
    ```
-2. **Bounded Exhaustive Differential & Structural Tests** (`formal_verify_test.go`, `structural_test.go`):
+2. **Bounded Exhaustive Differential & Structural Tests** (`formal_verify_test.go`):
    - Exhaustively compares `Evaluate` against a reference AST-reducing oracle across all operators, Go/JSON types, slices, paths, and error states.
+   - Compares `Parse` against the original `text/scanner` reference parser (`TestFormalParserDifferential`, `FuzzParserDifferential`).
    - Verifies `compileFastRegex` against Go `regexp` (RE2) and `float64InSorted` against linear scan.
    - **98.0% statement coverage** under `go test -cover ./...`.
 3. **Native Go Fuzzing** (`formal_verify_test.go`):
    ```bash
    go test -fuzz=FuzzParseNoPanic -fuzztime=10s ./...
+   go test -fuzz=FuzzParserDifferential -fuzztime=10s ./...
    go test -fuzz=FuzzFastRegexEquivalence -fuzztime=10s ./...
    go test -fuzz=FuzzArrayLiteralParse -fuzztime=10s ./...
    go test -fuzz=FuzzEvalStructured -fuzztime=10s ./...
